@@ -63,6 +63,19 @@ try:
         _win_t.DWORD,
     ]
     _gdi32.StretchBlt.restype = _win_t.BOOL
+    # 窗口层级（置底/置顶）：Qt 的 StaysOnBottom 在 Windows 上只做一次 HWND_BOTTOM，
+    # 窗口被激活/重新显示后可能漂回普通层级；这里用 Win32 强制 Z 序兜底。
+    _user32.SetWindowPos.argtypes = [
+        _win_t.HWND, _win_t.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, _win_t.UINT,
+    ]
+    _user32.SetWindowPos.restype = _win_t.BOOL
+    _HWND_TOPMOST = _win_t.HWND(-1)
+    _HWND_NOTOPMOST = _win_t.HWND(-2)
+    _HWND_BOTTOM = _win_t.HWND(1)
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOMOVE = 0x0002
+    _SWP_NOACTIVATE = 0x0010
     _GDI_OK = True
 except Exception:
     ctypes = None
@@ -357,6 +370,10 @@ class Plugin(CW2Plugin):
         self._glass_affinity = False
         self._glass_last_sig = None
         self._glass_warned = False
+        # 窗口层级兜底：激活/系统重排把置底窗口顶起来时，定时压回去
+        self._layer_timer = QTimer(self)
+        self._layer_timer.setInterval(1000)
+        self._layer_timer.timeout.connect(self._enforce_layer)
         self._load_desktop_cfg()
         self._load_rotation_cfg()
 
@@ -1093,6 +1110,10 @@ class Plugin(CW2Plugin):
         if not self._desk_on:
             self._desk_cfg["edit"] = False
             self._desk_edit_baseline = None
+            try:
+                self._layer_timer.stop()
+            except Exception:
+                pass
             if self._desk_view:
                 self._desk_view.hide()
             self._update_glass()
@@ -1110,23 +1131,81 @@ class Plugin(CW2Plugin):
             self._desk_cfg["h"] = h
             # 按用户选择的层级显式设置窗口 flag，避免 Qt.Tool 无父窗口时层级漂移
             # （平时被压到下面、编辑后又冒到顶上）。编辑期间临时置顶，退出后恢复。
-            layer = self._desk_cfg.get("layer", "bottom")
-            if self._desk_cfg.get("edit"):
-                view.setFlag(Qt.WindowStaysOnBottomHint, False)
-                view.setFlag(Qt.WindowStaysOnTopHint, True)
-            else:
-                view.setFlag(Qt.WindowStaysOnTopHint, layer == "top")
-                view.setFlag(Qt.WindowStaysOnBottomHint, layer == "bottom")
+            editing = bool(self._desk_cfg.get("edit"))
+            layer = self._desk_cfg.get("layer", "bottom") or "bottom"
+            # 一次性 setFlags：不要「先加 top、再清 bottom」，否则中间会出现
+            # 同时置顶+置底的冲突状态，Windows 上可能两个都不生效。
+            flags = Qt.FramelessWindowHint | Qt.Tool
+            if editing or layer == "top":
+                flags |= Qt.WindowStaysOnTopHint
+            elif layer == "bottom":
+                flags |= Qt.WindowStaysOnBottomHint
+            if not editing:
+                # 平时是「桌面挂件」：鼠标穿透 + 不抢焦点，点不到、也不会被激活顶到前面
+                flags |= Qt.WindowTransparentForInput
+                flags |= Qt.WindowDoesNotAcceptFocus
+            view.setFlags(flags)
             self._apply_view_geometry()
             view.show()
-            if not self._desk_cfg.get("edit"):
+            if not editing:
                 if layer == "bottom":
                     view.lower()
                 else:
                     view.raise_()
+            # Win32 强制 Z 序（Qt 的 hint 在 Windows 上不总是可靠）
+            self._apply_layer_native(layer, editing)
+            self._update_layer_timer()
             self._update_glass()
         except Exception as e:
             print(f"[daily.quote] 显示桌面窗口失败: {e}")
+    # ── 窗口层级（置底 / 置顶 / 普通）──────────────────────────
+    def _apply_layer_native(self, layer, editing):
+        """用 Win32 强制窗口的 Z 序位置。
+
+        - 编辑中 / layer=top：HWND_TOPMOST（浮于所有窗口之上，编辑时才看得见）
+        - layer=bottom：HWND_BOTTOM（沉到所有普通窗口之下，贴桌面）
+        - layer=normal：HWND_NOTOPMOST（保持普通层级，不置顶）
+        """
+        if not _GDI_OK or self._desk_view is None:
+            return
+        try:
+            hwnd = int(self._desk_view.winId() or 0)
+            if not hwnd:
+                return
+            if editing or layer == "top":
+                target = _HWND_TOPMOST
+            elif layer == "bottom":
+                target = _HWND_BOTTOM
+            else:
+                target = _HWND_NOTOPMOST
+            _user32.SetWindowPos(
+                _win_t.HWND(hwnd), target, 0, 0, 0, 0,
+                _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _enforce_layer(self):
+        """1s 兜底：层级被激活/系统重排打乱后压回去。"""
+        if not self._desk_on or self._desk_view is None or not self._desk_view.isVisible():
+            self._layer_timer.stop()
+            return
+        layer = self._desk_cfg.get("layer", "bottom") or "bottom"
+        editing = bool(self._desk_cfg.get("edit"))
+        if editing or layer in ("top", "bottom"):
+            self._apply_layer_native(layer, editing)
+
+    def _update_layer_timer(self):
+        want = bool(
+            self._desk_on and self._desk_view is not None
+            and self._desk_view.isVisible()
+            and (self._desk_cfg.get("edit")
+                 or (self._desk_cfg.get("layer", "bottom") or "bottom") in ("top", "bottom")))
+        if want:
+            if not self._layer_timer.isActive():
+                self._layer_timer.start()
+        else:
+            self._layer_timer.stop()
+
     # ── 生命周期 ────────────────────────────────────────────
     def on_load(self):
         super().on_load()
@@ -1190,6 +1269,10 @@ class Plugin(CW2Plugin):
             except Exception:
                 pass
         self._threads.clear()
+        try:
+            self._layer_timer.stop()
+        except Exception:
+            pass
         self._stop_glass()
         if self._glass_capturer is not None:
             try:

@@ -47,6 +47,10 @@ PluginPage {
         page.glassDepth = clampNum(c.glassDepth, 0.0, 2.0, 0.9)
         page.glassFrost = clampNum(c.glassFrost, 0.0, 1.0, 0.12)
         page.glassTint = clampNum(c.glassTint, 0.0, 0.6, 0.14)
+        // 下拉框必须在读回配置后显式同步一次：它的 Component.onCompleted
+        // 在页面 reload() 之前执行，否则永远显示第一项「置底」（与真实配置不符）。
+        if (layerCombo)
+            layerCombo.currentIndex = Math.max(0, layerCombo.indexOfValue(page.deskLayer || "bottom"))
         page.syncing = false
     }
 
@@ -326,10 +330,11 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             title: qsTr("窗口层级")
-            description: qsTr("桌面一言的显示层级：置顶浮于所有窗口之上；置底贴桌面（会被其它窗口遮挡）；普通随窗口正常排列。")
+            description: qsTr("桌面一言的显示层级：置顶浮于所有窗口之上；置底贴桌面（会被其它窗口遮挡）；普通随窗口正常排列。编辑期间会临时置顶，保存/取消后恢复所选层级。")
             enabled: page.deskEnabled
 
             ComboBox {
+                id: layerCombo
                 Layout.preferredWidth: 220
                 textRole: "text"
                 valueRole: "value"
@@ -346,7 +351,7 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             title: qsTr("编辑桌面一言")
-            description: qsTr("点击后回到桌面并进入编辑窗口：拖动移动、拖角缩放、方向键微调，Esc 取消、Enter 保存；一言仅在设定范围内展示并自适应字号。")
+            description: qsTr("点击后回到桌面并进入编辑窗口：拖动移动、拖角缩放、方向键微调，Esc 取消、Enter 保存；一言仅在设定范围内展示并自适应字号。编辑期间窗口会临时置顶，退出编辑后恢复上方所选的层级。")
             enabled: page.deskEnabled
 
             RowLayout {
