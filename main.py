@@ -6,6 +6,10 @@ Class Widgets 2 每日一言插件：支持「中文一言 / 英文一言 / 诗�
 - 组件设置页：来源开关、轮播方式（每节课后 / 自定义间隔）、字体大小与同步主程序字体、
   滚动方式（不滚动 / 纵向 / 横向从右到左）、自定义组件框大小。
 - 插件设置页：桌面一言模式（展示类型、字体颜色、背景透明度、编辑窗口）。
+- 桌面一言编辑窗口：拖动移动 + 八向缩放手柄 + 屏幕吸附 + Esc 取消 / Enter 保存；
+  编辑期间窗口临时置顶，避免被其它窗口挡住看不到。
+- 实验性液态玻璃背景（默认关闭）：抓取窗口背后的真实桌面（GDI 抓屏 + 窗口排除截屏），
+  用 GLSL 做圆角透镜折射 / 边缘色散 / 镜面高光，参考 CW2「液态玻璃」主题与深清 App 的实现。
 """
 
 from __future__ import annotations
@@ -16,9 +20,175 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ClassWidgets.SDK import CW2Plugin, PluginAPI
-from PySide6.QtCore import Property, QThread, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtQuick import QQuickView
+from PySide6.QtCore import (
+    Property, QThread, QTimer, QUrl, Qt, Signal, Slot, QPoint, QMutex, QMutexLocker,
+)
+from PySide6.QtGui import QGuiApplication, QImage
+from PySide6.QtQuick import QQuickView, QQuickImageProvider
+
+# ── 液态玻璃：Windows GDI 抓屏（只抓窗口背后的桌面，不含本窗口自身）─────────
+WDA_NONE = 0x00000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+SRCCOPY = 0x00CC0020
+DIB_RGB_COLORS = 0
+
+try:
+    import ctypes
+    import ctypes.wintypes as _win_t
+
+    _user32 = ctypes.windll.user32
+    _gdi32 = ctypes.windll.gdi32
+    _user32.SetWindowDisplayAffinity.argtypes = [_win_t.HWND, _win_t.DWORD]
+    _user32.SetWindowDisplayAffinity.restype = _win_t.BOOL
+    _user32.GetDC.argtypes = [_win_t.HWND]
+    _user32.GetDC.restype = _win_t.HDC
+    _user32.ReleaseDC.argtypes = [_win_t.HWND, _win_t.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _gdi32.CreateCompatibleDC.argtypes = [_win_t.HDC]
+    _gdi32.CreateCompatibleDC.restype = _win_t.HDC
+    _gdi32.DeleteDC.argtypes = [_win_t.HDC]
+    _gdi32.DeleteDC.restype = _win_t.BOOL
+    _gdi32.CreateDIBSection.argtypes = [
+        _win_t.HDC, ctypes.c_void_p, _win_t.UINT, ctypes.POINTER(ctypes.c_void_p),
+        _win_t.HANDLE, _win_t.DWORD,
+    ]
+    _gdi32.CreateDIBSection.restype = _win_t.HBITMAP
+    _gdi32.SelectObject.argtypes = [_win_t.HDC, ctypes.c_void_p]
+    _gdi32.SelectObject.restype = ctypes.c_void_p
+    _gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    _gdi32.DeleteObject.restype = _win_t.BOOL
+    _gdi32.StretchBlt.argtypes = [
+        _win_t.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _win_t.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _win_t.DWORD,
+    ]
+    _gdi32.StretchBlt.restype = _win_t.BOOL
+    _GDI_OK = True
+except Exception:
+    ctypes = None
+    _win_t = None
+    _user32 = None
+    _gdi32 = None
+    _GDI_OK = False
+
+
+if _GDI_OK:
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", _win_t.DWORD), ("biWidth", _win_t.LONG), ("biHeight", _win_t.LONG),
+            ("biPlanes", _win_t.WORD), ("biBitCount", _win_t.WORD),
+            ("biCompression", _win_t.DWORD), ("biSizeImage", _win_t.DWORD),
+            ("biXPelsPerMeter", _win_t.LONG), ("biYPelsPerMeter", _win_t.LONG),
+            ("biClrUsed", _win_t.DWORD), ("biClrImportant", _win_t.DWORD),
+        ]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", _win_t.DWORD * 3)]
+
+    class _GlassCapturer:
+        """复用 GDI DC/DIB，12 fps 左右的抓屏开销很小。"""
+
+        def __init__(self):
+            self._src_dc = None
+            self._mem_dc = None
+            self._bitmap = None
+            self._bits = ctypes.c_void_p()
+            self._size = (0, 0)
+
+        def _ensure(self, dw, dh):
+            if self._size == (dw, dh) and self._bitmap:
+                return True
+            self._release()
+            self._src_dc = _user32.GetDC(None)
+            if not self._src_dc:
+                return False
+            self._mem_dc = _gdi32.CreateCompatibleDC(self._src_dc)
+            bmi = _BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = dw
+            bmi.bmiHeader.biHeight = -dh
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            self._bits = ctypes.c_void_p()
+            self._bitmap = _gdi32.CreateDIBSection(
+                self._mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS,
+                ctypes.byref(self._bits), None, 0)
+            if not self._bitmap:
+                self._release()
+                return False
+            _gdi32.SelectObject(self._mem_dc, self._bitmap)
+            self._size = (dw, dh)
+            return True
+
+        def capture(self, x, y, w, h, scale):
+            if w <= 0 or h <= 0:
+                return None
+            dw = max(1, int(round(w * scale)))
+            dh = max(1, int(round(h * scale)))
+            try:
+                if not self._ensure(dw, dh):
+                    return None
+                ok = _gdi32.StretchBlt(self._mem_dc, 0, 0, dw, dh, self._src_dc,
+                                       int(x), int(y), int(w), int(h), SRCCOPY)
+                if not ok:
+                    return None
+                addr = ctypes.cast(self._bits, ctypes.POINTER(ctypes.c_ubyte))
+                raw = ctypes.string_at(addr, dw * dh * 4)
+                return QImage(raw, dw, dh, dw * 4, QImage.Format_ARGB32).copy()
+            except Exception:
+                return None
+
+        def _release(self):
+            try:
+                if self._bitmap and _gdi32:
+                    _gdi32.DeleteObject(self._bitmap)
+                if self._mem_dc and _gdi32:
+                    _gdi32.DeleteDC(self._mem_dc)
+                if self._src_dc and _user32:
+                    _user32.ReleaseDC(None, self._src_dc)
+            except Exception:
+                pass
+            self._bitmap = None
+            self._mem_dc = None
+            self._src_dc = None
+            self._size = (0, 0)
+
+        def release(self):
+            self._release()
+else:
+    class _GlassCapturer:
+        """非 Windows（或 GDI 不可用）：抓屏永远失败，液态玻璃自动回退。"""
+
+        def capture(self, *args, **kwargs):
+            return None
+
+        def release(self):
+            pass
+
+
+class _BackdropProvider(QQuickImageProvider):
+    """把最新一帧「窗口背后的桌面」交给 QML 的 image://dailyquote/backdrop。"""
+
+    def __init__(self):
+        super().__init__(QQuickImageProvider.Image)
+        self._image = QImage()
+        self._lock = QMutex()
+
+    def update(self, image):
+        with QMutexLocker(self._lock):
+            self._image = image
+
+    def requestImage(self, image_id, size, requested_size):  # noqa: N802
+        with QMutexLocker(self._lock):
+            image = self._image
+        if image.isNull():
+            image = QImage(2, 2, QImage.Format_ARGB32)
+            image.fill(0)
+        if size is not None:
+            size.setWidth(image.width())
+            size.setHeight(image.height())
+        return image
 
 HEADERS = {
     "User-Agent": (
@@ -124,6 +294,16 @@ class Plugin(CW2Plugin):
 
     dailyQuoteChanged = Signal()   # 当前来源内容变化
     desktopChanged = Signal()      # 桌面一言配置变化
+    glassChanged = Signal()        # 液态玻璃帧/状态更新（避免每帧重算文本绑定）
+
+    # 桌面一言编辑模式的外扩像素（窗口变大，给 HUD / 手柄留位置）
+    EDIT_PAD_TOP = 64
+    EDIT_PAD_SIDE = 20
+    EDIT_PAD_BOTTOM = 20
+    # 液态玻璃：纹理在卡片四周多抓一圈，边缘折射才能采到「卡片外」的内容
+    GLASS_PAD = 26
+    GLASS_CAPTURE_SCALE = 1.0
+    GLASS_FPS = 12
 
     def __init__(self, api: PluginAPI):
         super().__init__(api)
@@ -158,12 +338,34 @@ class Plugin(CW2Plugin):
             "textColor": "#ffffff", "bgEnabled": False, "bgOpacity": 0.5,
             "w": 380, "h": 160, "edit": False, "showAuthor": True,
             "layer": "bottom",   # top / bottom / normal：桌面一言窗口层级（默认贴桌面）
+            # 实验性液态玻璃背景（默认关闭）
+            "glassEnabled": False, "glassDepth": 0.9,
+            "glassFrost": 0.12, "glassTint": 0.14,
         }
+        # 进入编辑前的位置/尺寸快照：取消编辑时原样还原
+        self._desk_edit_baseline = None
+        # 液态玻璃：抓屏状态（provider 由 QQuickView 引擎持有）
+        self._glass_provider = None
+        self._glass_capturer = _GlassCapturer()
+        self._glass_timer = QTimer(self)
+        self._glass_timer.setInterval(max(1, int(1000 / self.GLASS_FPS)))
+        self._glass_timer.timeout.connect(self._glass_tick)
+        self._glass_revision = 0
+        self._glass_ready = False
+        self._glass_tex = (0, 0, 0, 0)
+        self._glass_hwnd = 0
+        self._glass_affinity = False
+        self._glass_last_sig = None
+        self._glass_warned = False
         self._load_desktop_cfg()
         self._load_rotation_cfg()
 
         try:
             self.api.runtime.statusChanged.connect(self._on_status_changed)
+        except Exception:
+            pass
+        try:
+            self.api.theme.changed.connect(self._on_theme_changed)
         except Exception:
             pass
 
@@ -204,6 +406,41 @@ class Plugin(CW2Plugin):
     deskHeight = Property(int, lambda s: int(s._desk_cfg.get("h", 160)), notify=desktopChanged)
     # 主程序「字体」设置项（桌面一言直接同步它）
     mainFontFamily = Property(str, lambda s: s._get_main_font(), notify=desktopChanged)
+
+    # ── 桌面一言：编辑窗口几何（QML 用这些做布局）──────────────
+    deskEditPadTop = Property(
+        int, lambda s: s.EDIT_PAD_TOP if s._desk_cfg.get("edit") else 0, notify=desktopChanged)
+    deskEditPadSide = Property(
+        int, lambda s: s.EDIT_PAD_SIDE if s._desk_cfg.get("edit") else 0, notify=desktopChanged)
+    deskEditPadBottom = Property(
+        int, lambda s: s.EDIT_PAD_BOTTOM if s._desk_cfg.get("edit") else 0, notify=desktopChanged)
+    deskW = Property(int, lambda s: int(s._desk_cfg.get("w", 380)), notify=desktopChanged)
+    deskH = Property(int, lambda s: int(s._desk_cfg.get("h", 160)), notify=desktopChanged)
+    deskWidgetX = Property(int, lambda s: int(s._desk_pos[0]) if s._desk_pos else 0, notify=desktopChanged)
+    deskWidgetY = Property(int, lambda s: int(s._desk_pos[1]) if s._desk_pos else 0, notify=desktopChanged)
+    deskScreenX = Property(int, lambda s: s._screen_geo()[0], notify=desktopChanged)
+    deskScreenY = Property(int, lambda s: s._screen_geo()[1], notify=desktopChanged)
+    deskScreenW = Property(int, lambda s: s._screen_geo()[2], notify=desktopChanged)
+    deskScreenH = Property(int, lambda s: s._screen_geo()[3], notify=desktopChanged)
+    # 主程序当前主题的强调色（跟随主题，不写死）
+    deskAccentColor = Property(str, lambda s: s._theme_accent(), notify=desktopChanged)
+
+    # ── 实验性液态玻璃背景 ──────────────────────────────────
+    deskGlassEnabled = Property(
+        bool, lambda s: bool(s._desk_cfg.get("glassEnabled", False)), notify=glassChanged)
+    deskGlassDepth = Property(
+        float, lambda s: float(s._desk_cfg.get("glassDepth", 0.9)), notify=glassChanged)
+    deskGlassFrost = Property(
+        float, lambda s: float(s._desk_cfg.get("glassFrost", 0.12)), notify=glassChanged)
+    deskGlassTint = Property(
+        float, lambda s: float(s._desk_cfg.get("glassTint", 0.14)), notify=glassChanged)
+    deskGlassTintColor = Property(str, lambda s: s._glass_tint_color(), notify=glassChanged)
+    deskGlassRevision = Property(int, lambda s: s._glass_revision, notify=glassChanged)
+    deskGlassReady = Property(bool, lambda s: s._glass_ready, notify=glassChanged)
+    deskGlassTexX = Property(int, lambda s: int(s._glass_tex[0]), notify=glassChanged)
+    deskGlassTexY = Property(int, lambda s: int(s._glass_tex[1]), notify=glassChanged)
+    deskGlassTexW = Property(int, lambda s: int(s._glass_tex[2]), notify=glassChanged)
+    deskGlassTexH = Property(int, lambda s: int(s._glass_tex[3]), notify=glassChanged)
 
     # ── 定时器 ──────────────────────────────────────────────
     def _setup_daily_timer(self):
@@ -386,6 +623,8 @@ class Plugin(CW2Plugin):
                         self._desk_pos = [int(pos[0]), int(pos[1])]
         except Exception as e:
             print(f"[daily.quote] 读取桌面配置失败: {e}")
+        # 编辑是临时状态：上次退出时若停在编辑态，启动后一律回到普通显示
+        self._desk_cfg["edit"] = False
 
     def _save_desktop_cfg(self):
         try:
@@ -428,9 +667,12 @@ class Plugin(CW2Plugin):
     def setDesktopEnabled(self, on):
         self._desk_on = bool(on)
         self._desk_cfg["edit"] = False
+        self._desk_edit_baseline = None
         self._save_desktop_cfg()
         self._fetch_missing()      # 桌面来源可能还没被抓取过
         self._sync_desktop()
+        if not self._desk_on:
+            self._update_glass()
         self.desktopChanged.emit()
 
     @Slot(str)
@@ -446,26 +688,204 @@ class Plugin(CW2Plugin):
         self._sync_desktop()
         self.desktopChanged.emit()
 
+    # ── 编辑窗口 ────────────────────────────────────────────
     @Slot(bool)
     def setDesktopEditMode(self, on):
-        self._desk_cfg["edit"] = bool(on)
+        """旧入口（早期设置页用）：进入/退出编辑模式。"""
+        if on:
+            self.beginDesktopEdit()
+        else:
+            self.cancelDesktopEdit()
+
+    @Slot()
+    def beginDesktopEdit(self):
+        """进入桌面编辑：窗口按 EDIT_PAD_* 外扩，并临时置顶到所有窗口之上。
+
+        桌面一言平时是「贴桌面」层级，设置窗口打开时会把它完全挡住——
+        这里临时置顶，用户才能看到并拖动/缩放它，退出编辑后再恢复原层级。
+        """
+        if not self._desk_on:
+            return
+        if self._desk_edit_baseline is None:
+            self._desk_edit_baseline = {
+                "pos": list(self._desk_pos) if self._desk_pos else None,
+                "w": int(self._desk_cfg.get("w", 380)),
+                "h": int(self._desk_cfg.get("h", 160)),
+                "layer": self._desk_cfg.get("layer", "bottom"),
+            }
+        self._desk_cfg["edit"] = True
+        self._sync_desktop()
+        view = self._desk_view
+        if view is not None:
+            try:
+                view.raise_()
+                view.requestActivate()
+            except Exception:
+                pass
+        self.desktopChanged.emit()
+
+    @Slot()
+    def cancelDesktopEdit(self):
+        """取消编辑：位置/尺寸/层级恢复到进入编辑前。"""
+        base = self._desk_edit_baseline or {}
+        self._desk_cfg["edit"] = False
+        self._desk_edit_baseline = None
+        if base:
+            if base.get("pos") is not None:
+                self._desk_pos = list(base["pos"])
+            self._desk_cfg["w"] = int(base.get("w", 380))
+            self._desk_cfg["h"] = int(base.get("h", 160))
+            self._desk_cfg["layer"] = base.get("layer", self._desk_cfg.get("layer", "bottom"))
+        if self._desk_on:
+            self._sync_desktop()
+        self.desktopChanged.emit()
+
+    @Slot()
+    def confirmDesktopEdit(self):
+        self._desk_cfg["edit"] = False
+        self._desk_edit_baseline = None
+        self._save_desktop_cfg()
+        self._sync_desktop()
+        self.desktopChanged.emit()
+
+    @Slot(int, int, int, int)
+    def previewDesktopRect(self, x, y, w, h):
+        """拖动/缩放过程中逐帧调用：只移动窗口，不落盘（松手时 commit）。"""
+        x, y, w, h = self._clamp_rect(x, y, w, h)
+        self._desk_pos = [x, y]
+        self._desk_cfg["w"] = w
+        self._desk_cfg["h"] = h
+        self._apply_view_geometry()
+        self.desktopChanged.emit()
+
+    @Slot()
+    def commitDesktopRect(self):
+        self._save_desktop_cfg()
+        self.desktopChanged.emit()
+
+    @Slot(int, int)
+    def nudgeDesktop(self, dx, dy):
+        """键盘微调：方向键 1px，Shift+方向键 10px。"""
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        self._ensure_default_pos()
+        self.previewDesktopRect(int(self._desk_pos[0]) + int(dx),
+                                int(self._desk_pos[1]) + int(dy), w, h)
+        self.commitDesktopRect()
+
+    @Slot()
+    def resetDesktopDefaults(self):
+        """位置/尺寸恢复默认（编辑中保持编辑状态）。"""
+        self._desk_pos = None
+        self._desk_cfg["w"] = 380
+        self._desk_cfg["h"] = 160
+        self._ensure_default_pos()
+        self._apply_view_geometry()
         self._save_desktop_cfg()
         self.desktopChanged.emit()
 
     @Slot(int, int)
     def moveDesktopBy(self, dx, dy):
-        if self._desk_view:
-            self._desk_pos = [self._desk_view.x() + int(dx), self._desk_view.y() + int(dy)]
-            self._desk_view.setX(self._desk_pos[0])
-            self._desk_view.setY(self._desk_pos[1])
+        if self._desk_view is None or not self._desk_cfg.get("edit"):
+            return
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        self._ensure_default_pos()
+        self.previewDesktopRect(int(self._desk_pos[0]) + int(dx),
+                                int(self._desk_pos[1]) + int(dy), w, h)
 
     @Slot()
     def resetDesktopPos(self):
         """把桌面一言窗口重置回右上角（清除已保存位置）。"""
+        self._desk_edit_baseline = None
         self._desk_pos = None
+        self._ensure_default_pos()
         self._save_desktop_cfg()
-        self._sync_desktop()
-        self.desktopChanged.emit()
+        if self._desk_on:
+            self._sync_desktop()
+        else:
+            self.desktopChanged.emit()
+
+    @Slot(int, int)
+    def resizeDesktop(self, w, h):
+        if self._desk_view is None:
+            return
+        self._ensure_default_pos()
+        self.previewDesktopRect(int(self._desk_pos[0]), int(self._desk_pos[1]), int(w), int(h))
+        self.commitDesktopRect()
+
+    @Slot(result=str)
+    def getDesktopConfigJson(self):
+        return json.dumps({"enabled": self._desk_on, "config": self._desk_cfg}, ensure_ascii=False)
+
+    # ── 几何辅助（编辑窗口 / 抓屏都用到）────────────────────
+    def _screen_for(self, x, y):
+        try:
+            scr = QGuiApplication.screenAt(QPoint(int(x), int(y)))
+        except Exception:
+            scr = None
+        return scr or QGuiApplication.primaryScreen()
+
+    def _screen_geo(self):
+        """当前内容区所在屏幕的 availableGeometry：(x, y, w, h)，屏幕逻辑坐标。"""
+        self._ensure_default_pos()
+        x, y = self._desk_pos if self._desk_pos else (0, 0)
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        scr = self._screen_for(x + w // 2, y + h // 2)
+        g = scr.availableGeometry() if scr else None
+        if g is None:
+            return (0, 0, 1920, 1080)
+        return (int(g.x()), int(g.y()), int(g.width()), int(g.height()))
+
+    def _ensure_default_pos(self):
+        if self._desk_pos is not None:
+            return
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        scr = QGuiApplication.primaryScreen()
+        g = scr.availableGeometry() if scr else None
+        if g is None:
+            self._desk_pos = [24, 24]
+        else:
+            self._desk_pos = [int(g.right() - w - 23), int(g.top() + 24)]
+        x, y, w, h = self._clamp_rect(self._desk_pos[0], self._desk_pos[1], w, h)
+        self._desk_pos = [x, y]
+        self._desk_cfg["w"] = w
+        self._desk_cfg["h"] = h
+
+    def _clamp_rect(self, x, y, w, h):
+        """把内容区矩形夹进所在屏幕，最小 160x60。"""
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        scr = self._screen_for(x + w // 2, y + h // 2)
+        g = scr.availableGeometry() if scr else None
+        if g is None:
+            return x, y, max(160, w), max(60, h)
+        w = max(160, min(int(g.width()), w))
+        h = max(60, min(int(g.height()), h))
+        x = max(int(g.x()), min(int(g.x() + g.width() - w), x))
+        y = max(int(g.y()), min(int(g.y() + g.height() - h), y))
+        return x, y, w, h
+
+    def _edit_pads(self):
+        if not self._desk_cfg.get("edit"):
+            return 0, 0, 0
+        return self.EDIT_PAD_TOP, self.EDIT_PAD_SIDE, self.EDIT_PAD_BOTTOM
+
+    def _apply_view_geometry(self):
+        """按「内容区矩形 + 编辑外扩」设置窗口几何。"""
+        view = self._desk_view
+        if view is None:
+            return
+        self._ensure_default_pos()
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        top, side, bottom = self._edit_pads()
+        x, y = self._desk_pos
+        view.setX(int(x - side))
+        view.setY(int(y - top))
+        view.setWidth(int(w + side * 2))
+        view.setHeight(int(h + top + bottom))
 
     @Slot(str)
     def setMainFont(self, family):
@@ -485,26 +905,163 @@ class Plugin(CW2Plugin):
             pass
         return self._main_font
 
-    @Slot(int, int)
-    def resizeDesktop(self, w, h):
-        self._desk_cfg["w"] = max(160, int(w))
-        self._desk_cfg["h"] = max(60, int(h))
-        if self._desk_view:
-            self._desk_view.setWidth(self._desk_cfg["w"])
-            self._desk_view.setHeight(self._desk_cfg["h"])
-        self._save_desktop_cfg()
+    # ── 主题 / 颜色 ─────────────────────────────────────────
+    def _theme_accent(self):
+        """主程序当前主题的强调色；读不到时退回 CW2 默认主题色。"""
+        try:
+            tid = ""
+            try:
+                tid = str(self.api.theme.current() or "")
+            except Exception:
+                tid = ""
+            app = getattr(self.api, "_app", None)
+            tm = getattr(app, "themeManager", None) if app is not None else None
+            if tm is None:
+                tm = getattr(app, "theme_manager", None) if app is not None else None
+            if not tid and tm is not None:
+                tid = str(getattr(tm, "currentTheme", "") or "")
+            if tm is not None and tid:
+                meta = tm.getThemeById(tid)
+                if meta:
+                    color = meta.get("color")
+                    if color:
+                        return str(color)
+        except Exception:
+            pass
+        return "#4099b2"
+
+    def _on_theme_changed(self, theme_id=""):
+        # 编辑 chrome / 玻璃 tint 都跟随主题色，主题切走后刷新一次
         self.desktopChanged.emit()
 
-    @Slot()
-    def confirmDesktopEdit(self):
-        self._desk_cfg["edit"] = False
-        self._save_desktop_cfg()
-        self._sync_desktop()
-        self.desktopChanged.emit()
+    def _glass_tint_color(self):
+        """按文字亮度选玻璃 tint：浅色字配深色玻璃，深色字配浅色玻璃。"""
+        try:
+            from PySide6.QtGui import QColor
+            col = QColor(str(self._desk_cfg.get("textColor", "#ffffff")))
+            if not col.isValid():
+                col = QColor("#ffffff")
+            lum = 0.2126 * col.redF() + 0.7152 * col.greenF() + 0.0722 * col.blueF()
+            return "#0B1220" if lum > 0.55 else "#FFFFFF"
+        except Exception:
+            return "#0B1220"
 
-    @Slot(result=str)
-    def getDesktopConfigJson(self):
-        return json.dumps({"enabled": self._desk_on, "config": self._desk_cfg}, ensure_ascii=False)
+    # ── 实验性液态玻璃：抓取窗口背后的真实桌面 ─────────────────
+    def _glass_active(self):
+        return bool(self._desk_on and self._desk_cfg.get("glassEnabled")
+                    and self._desk_view is not None and self._desk_view.isVisible())
+
+    def _update_glass(self):
+        if self._glass_active():
+            if not self._glass_timer.isActive():
+                self._glass_timer.start()
+        else:
+            self._stop_glass()
+
+    def _set_affinity(self, hwnd, enable):
+        """把窗口标记为「不参与截屏」，这样抓到的就是窗口背后真正的桌面内容。"""
+        if not _GDI_OK or not hwnd:
+            return False
+        try:
+            flag = WDA_EXCLUDEFROMCAPTURE if enable else WDA_NONE
+            return bool(_user32.SetWindowDisplayAffinity(_win_t.HWND(int(hwnd)), flag))
+        except Exception:
+            return False
+
+    def _stop_glass(self):
+        try:
+            self._glass_timer.stop()
+        except Exception:
+            pass
+        if self._glass_affinity and self._glass_hwnd:
+            self._set_affinity(self._glass_hwnd, False)
+        self._glass_affinity = False
+        self._glass_hwnd = 0
+        self._glass_last_sig = None
+        if self._glass_ready:
+            self._glass_ready = False
+            self.glassChanged.emit()
+
+    def _glass_tick(self):
+        """12 fps：抓窗口背后的桌面区域 → image provider → QML 玻璃 shader。"""
+        if not self._glass_active():
+            self._stop_glass()
+            return
+        view = self._desk_view
+        try:
+            hwnd = int(view.winId() or 0)
+        except Exception:
+            hwnd = 0
+        if not hwnd:
+            return
+        # 改窗口 flag / 重新 show 会重建原生窗口，HWND 变了要重新打标记
+        if hwnd != self._glass_hwnd:
+            if self._glass_affinity and self._glass_hwnd:
+                self._set_affinity(self._glass_hwnd, False)
+            self._glass_hwnd = hwnd
+            self._glass_affinity = self._set_affinity(hwnd, True)
+            if not self._glass_affinity:
+                if not self._glass_warned:
+                    self._glass_warned = True
+                    print("[daily.quote] 液态玻璃：当前系统不支持窗口排除截屏，已回退到普通背景")
+                if self._glass_ready:
+                    self._glass_ready = False
+                    self.glassChanged.emit()
+                return
+        if not self._glass_affinity:
+            return
+
+        self._ensure_default_pos()
+        w = int(self._desk_cfg.get("w", 380))
+        h = int(self._desk_cfg.get("h", 160))
+        x, y = int(self._desk_pos[0]), int(self._desk_pos[1])
+        scr = self._screen_for(x + w // 2, y + h // 2)
+        g = scr.geometry() if scr else None
+        dpr = float(scr.devicePixelRatio()) if scr else 1.0
+        if g is None:
+            return
+        left = max(int(g.x()), x - self.GLASS_PAD)
+        top = max(int(g.y()), y - self.GLASS_PAD)
+        right = min(int(g.x() + g.width()), x + w + self.GLASS_PAD)
+        bottom = min(int(g.y() + g.height()), y + h + self.GLASS_PAD)
+        tw, th = int(right - left), int(bottom - top)
+        if tw < 4 or th < 4:
+            return
+        if (left, top, tw, th) != self._glass_tex:
+            self._glass_tex = (left, top, tw, th)
+            if self._glass_ready:
+                self.glassChanged.emit()
+
+        image = self._glass_capturer.capture(
+            int(round(left * dpr)), int(round(top * dpr)),
+            int(round(tw * dpr)), int(round(th * dpr)),
+            self.GLASS_CAPTURE_SCALE)
+        if image is None or image.isNull():
+            return
+
+        # 便宜的签名：静态桌面时跳过纹理更新，动态内容（视频/壁纸动画）才持续刷新
+        sig = [left, top, image.width(), image.height()]
+        step_x = max(1, image.width() // 8)
+        step_y = max(1, image.height() // 4)
+        acc = 0
+        try:
+            for gy in range(0, image.height(), step_y):
+                for gx in range(0, image.width(), step_x):
+                    acc = (acc * 131 + image.pixel(gx, gy)) & 0xFFFFFFFF
+        except Exception:
+            pass
+        sig.append(acc)
+        sig = tuple(sig)
+        if sig == self._glass_last_sig:
+            return
+        self._glass_last_sig = sig
+        if self._glass_provider is not None:
+            self._glass_provider.update(image)
+        self._glass_revision += 1
+        if not self._glass_ready:
+            self._glass_ready = True
+            print("[daily.quote] 液态玻璃背景已启用（开启期间本窗口不会出现在截屏/录屏里）")
+        self.glassChanged.emit()
 
     def _ensure_desk_view(self):
         if self._desk_view is not None:
@@ -517,6 +1074,13 @@ class Plugin(CW2Plugin):
             view.setFlags(Qt.FramelessWindowHint | Qt.Tool)
             view.setColor(Qt.transparent)
             view.setResizeMode(QQuickView.SizeRootObjectToView)
+            # 液态玻璃的实时背景纹理
+            try:
+                self._glass_provider = _BackdropProvider()
+                view.engine().addImageProvider("dailyquote", self._glass_provider)
+            except Exception as e:
+                self._glass_provider = None
+                print(f"[daily.quote] 注册液态玻璃图像提供者失败: {e}")
             view.rootContext().setContextProperty("quoteBackend", self)
             view.setSource(QUrl.fromLocalFile(str(qml)))
             self._desk_view = view
@@ -527,37 +1091,42 @@ class Plugin(CW2Plugin):
 
     def _sync_desktop(self):
         if not self._desk_on:
+            self._desk_cfg["edit"] = False
+            self._desk_edit_baseline = None
             if self._desk_view:
                 self._desk_view.hide()
+            self._update_glass()
             return
         view = self._ensure_desk_view()
         if view is None:
             return
         try:
-            w = int(self._desk_cfg.get("w", 380))
-            h = int(self._desk_cfg.get("h", 160))
-            view.setWidth(w)
-            view.setHeight(h)
-            if self._desk_pos is None:
-                scr = QGuiApplication.primaryScreen()
-                geo = scr.availableGeometry()
-                self._desk_pos = [int(geo.right() - w - 24), int(geo.top() + 24)]
-            view.setX(self._desk_pos[0])
-            view.setY(self._desk_pos[1])
+            self._ensure_default_pos()
+            x, y, w, h = self._clamp_rect(
+                int(self._desk_pos[0]), int(self._desk_pos[1]),
+                int(self._desk_cfg.get("w", 380)), int(self._desk_cfg.get("h", 160)))
+            self._desk_pos = [x, y]
+            self._desk_cfg["w"] = w
+            self._desk_cfg["h"] = h
             # 按用户选择的层级显式设置窗口 flag，避免 Qt.Tool 无父窗口时层级漂移
-            # （平时被压到下面、编辑后又冒到顶上）。每次同步都重设，保证编辑
-            # 结束、重新显示后层级与平时一致。
+            # （平时被压到下面、编辑后又冒到顶上）。编辑期间临时置顶，退出后恢复。
             layer = self._desk_cfg.get("layer", "bottom")
-            view.setFlag(Qt.WindowStaysOnTopHint, layer == "top")
-            view.setFlag(Qt.WindowStaysOnBottomHint, layer == "bottom")
-            view.show()
-            if layer == "bottom":
-                view.lower()
+            if self._desk_cfg.get("edit"):
+                view.setFlag(Qt.WindowStaysOnBottomHint, False)
+                view.setFlag(Qt.WindowStaysOnTopHint, True)
             else:
-                view.raise_()
+                view.setFlag(Qt.WindowStaysOnTopHint, layer == "top")
+                view.setFlag(Qt.WindowStaysOnBottomHint, layer == "bottom")
+            self._apply_view_geometry()
+            view.show()
+            if not self._desk_cfg.get("edit"):
+                if layer == "bottom":
+                    view.lower()
+                else:
+                    view.raise_()
+            self._update_glass()
         except Exception as e:
             print(f"[daily.quote] 显示桌面窗口失败: {e}")
-
     # ── 生命周期 ────────────────────────────────────────────
     def on_load(self):
         super().on_load()
@@ -609,6 +1178,10 @@ class Plugin(CW2Plugin):
             self.api.runtime.statusChanged.disconnect(self._on_status_changed)
         except Exception:
             pass
+        try:
+            self.api.theme.changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
         for sid, t in list(self._threads.items()):
             try:
                 t.requestInterruption()
@@ -617,6 +1190,15 @@ class Plugin(CW2Plugin):
             except Exception:
                 pass
         self._threads.clear()
+        self._stop_glass()
+        if self._glass_capturer is not None:
+            try:
+                self._glass_capturer.release()
+            except Exception:
+                pass
+            self._glass_capturer = None
+        # provider 归 QQuickView 的引擎所有，删窗口前先丢掉 Python 引用
+        self._glass_provider = None
         if self._desk_view:
             try:
                 self._desk_view.hide()

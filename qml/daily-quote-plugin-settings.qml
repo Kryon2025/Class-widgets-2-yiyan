@@ -19,6 +19,10 @@ PluginPage {
     property string deskLayer: "bottom"
     property string deskFontFamily: ""
     property int deskFontSize: 20
+    property bool glassEnabled: false
+    property real glassDepth: 0.9
+    property real glassFrost: 0.12
+    property real glassTint: 0.14
     property bool syncing: false
 
     Component.onCompleted: reload()
@@ -39,6 +43,10 @@ PluginPage {
         page.deskLayer = c.layer || "bottom"
         page.deskFontFamily = c.fontFamily || ""
         page.deskFontSize = c.fontSize !== undefined ? c.fontSize : 20
+        page.glassEnabled = c.glassEnabled === true
+        page.glassDepth = clampNum(c.glassDepth, 0.0, 2.0, 0.9)
+        page.glassFrost = clampNum(c.glassFrost, 0.0, 1.0, 0.12)
+        page.glassTint = clampNum(c.glassTint, 0.0, 0.6, 0.14)
         page.syncing = false
     }
 
@@ -52,8 +60,18 @@ PluginPage {
             "showAuthor": page.showAuthor,
             "layer": page.deskLayer,
             "fontFamily": page.deskFontFamily,
-            "fontSize": page.deskFontSize
+            "fontSize": page.deskFontSize,
+            "glassEnabled": page.glassEnabled,
+            "glassDepth": page.glassDepth,
+            "glassFrost": page.glassFrost,
+            "glassTint": page.glassTint
         }))
+    }
+
+    function clampNum(v, lo, hi, def) {
+        var n = Number(v)
+        if (isNaN(n)) return def
+        return Math.max(lo, Math.min(hi, n))
     }
 
     function toggleDeskSrc(id, on) {
@@ -188,8 +206,8 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             title: qsTr("背景")
-            description: qsTr("默认透明背景；可开启不透明背景并调节透明度。")
-            enabled: page.deskEnabled
+            description: qsTr("默认透明背景；可开启不透明背景并调节透明度。开启液态玻璃后本卡片不生效。")
+            enabled: page.deskEnabled && !page.glassEnabled
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -220,6 +238,93 @@ PluginPage {
 
         SettingCard {
             Layout.fillWidth: true
+            title: qsTr("液态玻璃背景（实验性）")
+            description: qsTr("实验性：直接采样桌面真实内容做圆角透镜折射、边缘色散与镜面高光。开启后窗口会从所有截屏/录屏中隐藏（Windows 机制），关闭后自动恢复。")
+            enabled: page.deskEnabled
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Switch {
+                    text: qsTr("启用液态玻璃")
+                    checked: page.glassEnabled
+                    onCheckedChanged: { page.glassEnabled = checked; page.push() }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        Layout.preferredWidth: 64
+                        text: qsTr("折射强度")
+                    }
+                    Slider {
+                        Layout.fillWidth: true
+                        from: 0.0
+                        to: 2.0
+                        stepSize: 0.05
+                        value: page.glassDepth
+                        enabled: page.glassEnabled
+                        onMoved: { page.glassDepth = value; page.push() }
+                    }
+                    Text {
+                        Layout.preferredWidth: 44
+                        horizontalAlignment: Text.AlignRight
+                        text: page.glassDepth.toFixed(2)
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        Layout.preferredWidth: 64
+                        text: qsTr("磨砂")
+                    }
+                    Slider {
+                        Layout.fillWidth: true
+                        from: 0.0
+                        to: 1.0
+                        stepSize: 0.05
+                        value: page.glassFrost
+                        enabled: page.glassEnabled
+                        onMoved: { page.glassFrost = value; page.push() }
+                    }
+                    Text {
+                        Layout.preferredWidth: 44
+                        horizontalAlignment: Text.AlignRight
+                        text: page.glassFrost.toFixed(2)
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        Layout.preferredWidth: 64
+                        text: qsTr("玻璃浓度")
+                    }
+                    Slider {
+                        Layout.fillWidth: true
+                        from: 0.0
+                        to: 0.6
+                        stepSize: 0.05
+                        value: page.glassTint
+                        enabled: page.glassEnabled
+                        onMoved: { page.glassTint = value; page.push() }
+                    }
+                    Text {
+                        Layout.preferredWidth: 44
+                        horizontalAlignment: Text.AlignRight
+                        text: page.glassTint.toFixed(2)
+                    }
+                }
+            }
+        }
+
+        SettingCard {
+            Layout.fillWidth: true
             title: qsTr("窗口层级")
             description: qsTr("桌面一言的显示层级：置顶浮于所有窗口之上；置底贴桌面（会被其它窗口遮挡）；普通随窗口正常排列。")
             enabled: page.deskEnabled
@@ -241,14 +346,14 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             title: qsTr("编辑桌面一言")
-            description: qsTr("点击后回到桌面并打开编辑框：可拖动/缩放窗口，一言仅在设定范围内展示并自适应字号。点“确定”返回。")
+            description: qsTr("点击后回到桌面并进入编辑窗口：拖动移动、拖角缩放、方向键微调，Esc 取消、Enter 保存；一言仅在设定范围内展示并自适应字号。")
             enabled: page.deskEnabled
 
             RowLayout {
                 spacing: 8
                 Button {
                     text: qsTr("编辑")
-                    onClicked: if (backend) backend.setDesktopEditMode(true)
+                    onClicked: if (backend) backend.beginDesktopEdit()
                 }
                 Button {
                     text: qsTr("重置位置")
