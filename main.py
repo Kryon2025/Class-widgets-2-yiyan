@@ -1208,7 +1208,17 @@ class Plugin(CW2Plugin):
 
     # ── 生命周期 ────────────────────────────────────────────
     def on_load(self):
-        super().on_load()
+        # 主程序 CW2Plugin.on_load() 会 logger.debug(self.meta)，其中 meta["icon"] 是
+        # QUrl.fromLocalFile(...)；插件目录含中文（如二次测试程序）时 PySide6 的
+        # QUrl.__repr__ 会抛 UnicodeDecodeError，打断基类 on_load（此时注册已完成、
+        # initialized 还没发）。捕获后补发 initialized，再继续插件自己的加载。
+        try:
+            super().on_load()
+        except UnicodeDecodeError:
+            try:
+                self.initialized.emit()
+            except Exception:
+                pass
         self.api.widgets.register(
             widget_id="com.daily.quote.component",
             name="每日一言",
