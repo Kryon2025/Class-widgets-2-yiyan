@@ -243,7 +243,7 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             title: qsTr("液态玻璃背景（实验性）")
-            description: qsTr("实验性：直接采样桌面真实内容做圆角透镜折射、边缘色散与镜面高光。开启后窗口会从所有截屏/录屏中隐藏（Windows 机制），关闭后自动恢复。")
+            description: qsTr("实验性：背景取自系统壁纸（静态合成，不实时抓屏，不会把上层窗口折进玻璃里），做圆角透镜折射、边缘色散与镜面高光。")
             enabled: page.deskEnabled
 
             ColumnLayout {

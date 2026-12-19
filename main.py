@@ -8,13 +8,15 @@ Class Widgets 2 每日一言插件：支持「中文一言 / 英文一言 / 诗�
 - 插件设置页：桌面一言模式（展示类型、字体颜色、背景透明度、编辑窗口）。
 - 桌面一言编辑窗口：拖动移动 + 八向缩放手柄 + 屏幕吸附 + Esc 取消 / Enter 保存；
   编辑期间窗口临时置顶，避免被其它窗口挡住看不到。
-- 实验性液态玻璃背景（默认关闭）：抓取窗口背后的真实桌面（GDI 抓屏 + 窗口排除截屏），
-  用 GLSL 做圆角透镜折射 / 边缘色散 / 镜面高光，参考 CW2「液态玻璃」主题与深清 App 的实现。
+- 实验性液态玻璃背景（默认关闭）：背景纹理取自系统壁纸图像（静态合成，不实时抓屏，
+  不会把上层窗口折进玻璃里），用 GLSL 做圆角透镜折射 / 边缘色散 / 镜面高光，
+  参考 CW2「液态玻璃」主题与深清 App 的实现。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,43 +28,12 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQuick import QQuickView, QQuickImageProvider
 
-# ── 液态玻璃：Windows GDI 抓屏（只抓窗口背后的桌面，不含本窗口自身）─────────
-WDA_NONE = 0x00000000
-WDA_EXCLUDEFROMCAPTURE = 0x00000011
-SRCCOPY = 0x00CC0020
-DIB_RGB_COLORS = 0
-
+# ── 窗口层级（置底/置顶）：Win32 强制 Z 序兜底 ──────────────────
 try:
     import ctypes
     import ctypes.wintypes as _win_t
 
     _user32 = ctypes.windll.user32
-    _gdi32 = ctypes.windll.gdi32
-    _user32.SetWindowDisplayAffinity.argtypes = [_win_t.HWND, _win_t.DWORD]
-    _user32.SetWindowDisplayAffinity.restype = _win_t.BOOL
-    _user32.GetDC.argtypes = [_win_t.HWND]
-    _user32.GetDC.restype = _win_t.HDC
-    _user32.ReleaseDC.argtypes = [_win_t.HWND, _win_t.HDC]
-    _user32.ReleaseDC.restype = ctypes.c_int
-    _gdi32.CreateCompatibleDC.argtypes = [_win_t.HDC]
-    _gdi32.CreateCompatibleDC.restype = _win_t.HDC
-    _gdi32.DeleteDC.argtypes = [_win_t.HDC]
-    _gdi32.DeleteDC.restype = _win_t.BOOL
-    _gdi32.CreateDIBSection.argtypes = [
-        _win_t.HDC, ctypes.c_void_p, _win_t.UINT, ctypes.POINTER(ctypes.c_void_p),
-        _win_t.HANDLE, _win_t.DWORD,
-    ]
-    _gdi32.CreateDIBSection.restype = _win_t.HBITMAP
-    _gdi32.SelectObject.argtypes = [_win_t.HDC, ctypes.c_void_p]
-    _gdi32.SelectObject.restype = ctypes.c_void_p
-    _gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
-    _gdi32.DeleteObject.restype = _win_t.BOOL
-    _gdi32.StretchBlt.argtypes = [
-        _win_t.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        _win_t.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        _win_t.DWORD,
-    ]
-    _gdi32.StretchBlt.restype = _win_t.BOOL
     # 窗口层级（置底/置顶）：Qt 的 StaysOnBottom 在 Windows 上只做一次 HWND_BOTTOM，
     # 窗口被激活/重新显示后可能漂回普通层级；这里用 Win32 强制 Z 序兜底。
     _user32.SetWindowPos.argtypes = [
@@ -76,112 +47,16 @@ try:
     _SWP_NOSIZE = 0x0001
     _SWP_NOMOVE = 0x0002
     _SWP_NOACTIVATE = 0x0010
-    _GDI_OK = True
+    _Win32_OK = True
 except Exception:
     ctypes = None
     _win_t = None
     _user32 = None
-    _gdi32 = None
-    _GDI_OK = False
-
-
-if _GDI_OK:
-    class _BITMAPINFOHEADER(ctypes.Structure):
-        _fields_ = [
-            ("biSize", _win_t.DWORD), ("biWidth", _win_t.LONG), ("biHeight", _win_t.LONG),
-            ("biPlanes", _win_t.WORD), ("biBitCount", _win_t.WORD),
-            ("biCompression", _win_t.DWORD), ("biSizeImage", _win_t.DWORD),
-            ("biXPelsPerMeter", _win_t.LONG), ("biYPelsPerMeter", _win_t.LONG),
-            ("biClrUsed", _win_t.DWORD), ("biClrImportant", _win_t.DWORD),
-        ]
-
-    class _BITMAPINFO(ctypes.Structure):
-        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", _win_t.DWORD * 3)]
-
-    class _GlassCapturer:
-        """复用 GDI DC/DIB，12 fps 左右的抓屏开销很小。"""
-
-        def __init__(self):
-            self._src_dc = None
-            self._mem_dc = None
-            self._bitmap = None
-            self._bits = ctypes.c_void_p()
-            self._size = (0, 0)
-
-        def _ensure(self, dw, dh):
-            if self._size == (dw, dh) and self._bitmap:
-                return True
-            self._release()
-            self._src_dc = _user32.GetDC(None)
-            if not self._src_dc:
-                return False
-            self._mem_dc = _gdi32.CreateCompatibleDC(self._src_dc)
-            bmi = _BITMAPINFO()
-            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-            bmi.bmiHeader.biWidth = dw
-            bmi.bmiHeader.biHeight = -dh
-            bmi.bmiHeader.biPlanes = 1
-            bmi.bmiHeader.biBitCount = 32
-            bmi.bmiHeader.biCompression = 0
-            self._bits = ctypes.c_void_p()
-            self._bitmap = _gdi32.CreateDIBSection(
-                self._mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS,
-                ctypes.byref(self._bits), None, 0)
-            if not self._bitmap:
-                self._release()
-                return False
-            _gdi32.SelectObject(self._mem_dc, self._bitmap)
-            self._size = (dw, dh)
-            return True
-
-        def capture(self, x, y, w, h, scale):
-            if w <= 0 or h <= 0:
-                return None
-            dw = max(1, int(round(w * scale)))
-            dh = max(1, int(round(h * scale)))
-            try:
-                if not self._ensure(dw, dh):
-                    return None
-                ok = _gdi32.StretchBlt(self._mem_dc, 0, 0, dw, dh, self._src_dc,
-                                       int(x), int(y), int(w), int(h), SRCCOPY)
-                if not ok:
-                    return None
-                addr = ctypes.cast(self._bits, ctypes.POINTER(ctypes.c_ubyte))
-                raw = ctypes.string_at(addr, dw * dh * 4)
-                return QImage(raw, dw, dh, dw * 4, QImage.Format_ARGB32).copy()
-            except Exception:
-                return None
-
-        def _release(self):
-            try:
-                if self._bitmap and _gdi32:
-                    _gdi32.DeleteObject(self._bitmap)
-                if self._mem_dc and _gdi32:
-                    _gdi32.DeleteDC(self._mem_dc)
-                if self._src_dc and _user32:
-                    _user32.ReleaseDC(None, self._src_dc)
-            except Exception:
-                pass
-            self._bitmap = None
-            self._mem_dc = None
-            self._src_dc = None
-            self._size = (0, 0)
-
-        def release(self):
-            self._release()
-else:
-    class _GlassCapturer:
-        """非 Windows（或 GDI 不可用）：抓屏永远失败，液态玻璃自动回退。"""
-
-        def capture(self, *args, **kwargs):
-            return None
-
-        def release(self):
-            pass
+    _Win32_OK = False
 
 
 class _BackdropProvider(QQuickImageProvider):
-    """把最新一帧「窗口背后的桌面」交给 QML 的 image://dailyquote/backdrop。"""
+    """把当前壁纸的裁剪区域交给 QML 的 image://dailyquote/backdrop。"""
 
     def __init__(self):
         super().__init__(QQuickImageProvider.Image)
@@ -313,10 +188,9 @@ class Plugin(CW2Plugin):
     EDIT_PAD_TOP = 64
     EDIT_PAD_SIDE = 20
     EDIT_PAD_BOTTOM = 20
-    # 液态玻璃：纹理在卡片四周多抓一圈，边缘折射才能采到「卡片外」的内容
+    # 液态玻璃：纹理在卡片四周多裁一圈，边缘折射才能采到「卡片外」的壁纸
     GLASS_PAD = 26
-    GLASS_CAPTURE_SCALE = 1.0
-    GLASS_FPS = 12
+    GLASS_CHECK_MS = 500   # 壁纸/几何变化检测间隔（静态壁纸纹理，不需要帧率）
 
     def __init__(self, api: PluginAPI):
         super().__init__(api)
@@ -357,19 +231,17 @@ class Plugin(CW2Plugin):
         }
         # 进入编辑前的位置/尺寸快照：取消编辑时原样还原
         self._desk_edit_baseline = None
-        # 液态玻璃：抓屏状态（provider 由 QQuickView 引擎持有）
+        # 液态玻璃：静态壁纸纹理（provider 由 QQuickView 引擎持有）
         self._glass_provider = None
-        self._glass_capturer = _GlassCapturer()
         self._glass_timer = QTimer(self)
-        self._glass_timer.setInterval(max(1, int(1000 / self.GLASS_FPS)))
+        self._glass_timer.setInterval(max(1, int(self.GLASS_CHECK_MS)))
         self._glass_timer.timeout.connect(self._glass_tick)
         self._glass_revision = 0
         self._glass_ready = False
         self._glass_tex = (0, 0, 0, 0)
-        self._glass_hwnd = 0
-        self._glass_affinity = False
         self._glass_last_sig = None
-        self._glass_warned = False
+        self._wallpaper_src = None
+        self._wallpaper_img = None
         # 窗口层级兜底：激活/系统重排把置底窗口顶起来时，定时压回去
         self._layer_timer = QTimer(self)
         self._layer_timer.setInterval(1000)
@@ -903,6 +775,9 @@ class Plugin(CW2Plugin):
         view.setY(int(y - top))
         view.setWidth(int(w + side * 2))
         view.setHeight(int(h + top + bottom))
+        # 拖动/缩放时壁纸纹理跟着卡片位置重裁（静态壁纸，成本很低）
+        if self._glass_active():
+            self._glass_tick()
 
     @Slot(str)
     def setMainFont(self, family):
@@ -963,7 +838,7 @@ class Plugin(CW2Plugin):
         except Exception:
             return "#0B1220"
 
-    # ── 实验性液态玻璃：抓取窗口背后的真实桌面 ─────────────────
+    # ── 实验性液态玻璃：静态壁纸纹理 ─────────────────────────────
     def _glass_active(self):
         return bool(self._desk_on and self._desk_cfg.get("glassEnabled")
                     and self._desk_view is not None and self._desk_view.isVisible())
@@ -972,62 +847,96 @@ class Plugin(CW2Plugin):
         if self._glass_active():
             if not self._glass_timer.isActive():
                 self._glass_timer.start()
+            self._glass_tick()
         else:
             self._stop_glass()
-
-    def _set_affinity(self, hwnd, enable):
-        """把窗口标记为「不参与截屏」，这样抓到的就是窗口背后真正的桌面内容。"""
-        if not _GDI_OK or not hwnd:
-            return False
-        try:
-            flag = WDA_EXCLUDEFROMCAPTURE if enable else WDA_NONE
-            return bool(_user32.SetWindowDisplayAffinity(_win_t.HWND(int(hwnd)), flag))
-        except Exception:
-            return False
 
     def _stop_glass(self):
         try:
             self._glass_timer.stop()
         except Exception:
             pass
-        if self._glass_affinity and self._glass_hwnd:
-            self._set_affinity(self._glass_hwnd, False)
-        self._glass_affinity = False
-        self._glass_hwnd = 0
         self._glass_last_sig = None
         if self._glass_ready:
             self._glass_ready = False
             self.glassChanged.emit()
 
+    def _wallpaper_path(self):
+        """当前系统壁纸图片：TranscodedWallpaper（实际显示的壁纸）优先。"""
+        try:
+            base = os.environ.get("APPDATA")
+            if base:
+                p = Path(base) / "Microsoft" / "Windows" / "Themes" / "TranscodedWallpaper"
+                if p.is_file():
+                    return p
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+                    val, _ = winreg.QueryValueEx(k, "WallPaper")
+                if val:
+                    p = Path(str(val))
+                    if p.is_file():
+                        return p
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return None
+
+    def _wallpaper_image(self):
+        """读系统壁纸图像（按路径 + mtime 缓存）；读不到返回 None。"""
+        try:
+            p = self._wallpaper_path()
+            if p is None:
+                return None
+            mt = p.stat().st_mtime
+            if self._wallpaper_src == (str(p), mt) and self._wallpaper_img is not None:
+                return self._wallpaper_img
+            img = QImage(str(p))
+            if img.isNull():
+                return None
+            self._wallpaper_src = (str(p), mt)
+            self._wallpaper_img = img
+            return img
+        except Exception:
+            return None
+
+    def _wallpaper_crop(self, img, g, dpr, left, top, tw, th):
+        """把屏幕逻辑区域映射到「填充」模式显示的壁纸上并裁剪。
+
+        返回与屏幕可见壁纸一一对应的那部分（不抓屏、不包含上层窗口）。
+        """
+        try:
+            iw, ih = img.width(), img.height()
+            if iw <= 0 or ih <= 0:
+                return None
+            sw = float(g.width()) * dpr
+            sh = float(g.height()) * dpr
+            k = max(sw / iw, sh / ih)        # 屏幕物理像素 / 壁纸像素（Fill：铺满 + 居中裁切）
+            dw, dh = iw * k, ih * k
+            ovx, ovy = (dw - sw) / 2.0, (dh - sh) / 2.0
+            sx = ((left - g.x()) * dpr + ovx) / k
+            sy = ((top - g.y()) * dpr + ovy) / k
+            cw = max(1, int(round(tw * dpr / k)))
+            ch = max(1, int(round(th * dpr / k)))
+            x0 = max(0, min(iw - 1, int(round(sx))))
+            y0 = max(0, min(ih - 1, int(round(sy))))
+            cw = min(cw, iw - x0)
+            ch = min(ch, ih - y0)
+            if cw <= 0 or ch <= 0:
+                return None
+            return img.copy(int(x0), int(y0), int(cw), int(ch))
+        except Exception:
+            return None
+
     def _glass_tick(self):
-        """12 fps：抓窗口背后的桌面区域 → image provider → QML 玻璃 shader。"""
+        """静态壁纸 → 裁出卡片区域 → image provider → QML 玻璃 shader。
+
+        纹理只在卡片移动/缩放、屏幕或壁纸变化时重裁，平时什么也不做。
+        """
         if not self._glass_active():
             self._stop_glass()
             return
-        view = self._desk_view
-        try:
-            hwnd = int(view.winId() or 0)
-        except Exception:
-            hwnd = 0
-        if not hwnd:
-            return
-        # 改窗口 flag / 重新 show 会重建原生窗口，HWND 变了要重新打标记
-        if hwnd != self._glass_hwnd:
-            if self._glass_affinity and self._glass_hwnd:
-                self._set_affinity(self._glass_hwnd, False)
-            self._glass_hwnd = hwnd
-            self._glass_affinity = self._set_affinity(hwnd, True)
-            if not self._glass_affinity:
-                if not self._glass_warned:
-                    self._glass_warned = True
-                    print("[daily.quote] 液态玻璃：当前系统不支持窗口排除截屏，已回退到普通背景")
-                if self._glass_ready:
-                    self._glass_ready = False
-                    self.glassChanged.emit()
-                return
-        if not self._glass_affinity:
-            return
-
         self._ensure_default_pos()
         w = int(self._desk_cfg.get("w", 380))
         h = int(self._desk_cfg.get("h", 160))
@@ -1044,40 +953,31 @@ class Plugin(CW2Plugin):
         tw, th = int(right - left), int(bottom - top)
         if tw < 4 or th < 4:
             return
-        if (left, top, tw, th) != self._glass_tex:
-            self._glass_tex = (left, top, tw, th)
+        img = self._wallpaper_image()
+        if img is None:
+            self._glass_last_sig = None
             if self._glass_ready:
+                self._glass_ready = False
                 self.glassChanged.emit()
-
-        image = self._glass_capturer.capture(
-            int(round(left * dpr)), int(round(top * dpr)),
-            int(round(tw * dpr)), int(round(th * dpr)),
-            self.GLASS_CAPTURE_SCALE)
-        if image is None or image.isNull():
             return
-
-        # 便宜的签名：静态桌面时跳过纹理更新，动态内容（视频/壁纸动画）才持续刷新
-        sig = [left, top, image.width(), image.height()]
-        step_x = max(1, image.width() // 8)
-        step_y = max(1, image.height() // 4)
-        acc = 0
-        try:
-            for gy in range(0, image.height(), step_y):
-                for gx in range(0, image.width(), step_x):
-                    acc = (acc * 131 + image.pixel(gx, gy)) & 0xFFFFFFFF
-        except Exception:
-            pass
-        sig.append(acc)
-        sig = tuple(sig)
-        if sig == self._glass_last_sig:
+        sig = (left, top, tw, th, round(dpr, 3), self._wallpaper_src,
+               g.x(), g.y(), g.width(), g.height())
+        if sig == self._glass_last_sig and self._glass_ready:
+            if (left, top, tw, th) != self._glass_tex:
+                self._glass_tex = (left, top, tw, th)
+                self.glassChanged.emit()
+            return
+        crop = self._wallpaper_crop(img, g, dpr, left, top, tw, th)
+        if crop is None or crop.isNull():
             return
         self._glass_last_sig = sig
+        self._glass_tex = (left, top, tw, th)
         if self._glass_provider is not None:
-            self._glass_provider.update(image)
+            self._glass_provider.update(crop)
         self._glass_revision += 1
         if not self._glass_ready:
             self._glass_ready = True
-            print("[daily.quote] 液态玻璃背景已启用（开启期间本窗口不会出现在截屏/录屏里）")
+            print("[daily.quote] 液态玻璃背景已启用（静态壁纸合成，不实时抓屏）")
         self.glassChanged.emit()
 
     def _ensure_desk_view(self):
@@ -1091,7 +991,7 @@ class Plugin(CW2Plugin):
             view.setFlags(Qt.FramelessWindowHint | Qt.Tool)
             view.setColor(Qt.transparent)
             view.setResizeMode(QQuickView.SizeRootObjectToView)
-            # 液态玻璃的实时背景纹理
+            # 液态玻璃的静态壁纸纹理
             try:
                 self._glass_provider = _BackdropProvider()
                 view.engine().addImageProvider("dailyquote", self._glass_provider)
@@ -1166,7 +1066,7 @@ class Plugin(CW2Plugin):
         - layer=bottom：HWND_BOTTOM（沉到所有普通窗口之下，贴桌面）
         - layer=normal：HWND_NOTOPMOST（保持普通层级，不置顶）
         """
-        if not _GDI_OK or self._desk_view is None:
+        if not _Win32_OK or self._desk_view is None:
             return
         try:
             hwnd = int(self._desk_view.winId() or 0)
@@ -1284,12 +1184,6 @@ class Plugin(CW2Plugin):
         except Exception:
             pass
         self._stop_glass()
-        if self._glass_capturer is not None:
-            try:
-                self._glass_capturer.release()
-            except Exception:
-                pass
-            self._glass_capturer = None
         # provider 归 QQuickView 的引擎所有，删窗口前先丢掉 Python 引用
         self._glass_provider = None
         if self._desk_view:
