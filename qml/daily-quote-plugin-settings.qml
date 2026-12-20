@@ -242,8 +242,8 @@ PluginPage {
 
         SettingCard {
             Layout.fillWidth: true
-            title: qsTr("液态玻璃背景（实验性）")
-            description: qsTr("实验性：背景取自系统壁纸（静态合成，不实时抓屏，不会把上层窗口折进玻璃里），做圆角透镜折射、边缘色散与镜面高光。")
+            title: qsTr("液态玻璃背景（Beta）")
+            description: qsTr("Beta 测试功能：可能带来较高的性能占用。背景取自系统壁纸（静态合成，不实时抓屏，不会把上层窗口折进玻璃里），做圆角透镜折射、边缘色散与镜面高光。")
             enabled: page.deskEnabled
 
             ColumnLayout {

@@ -1,7 +1,7 @@
 {
  "id": "com.daily.quote",
  "name": "每日一言",
- "version": "1.2.3", 
+ "version": "1.3.0", 
  "api_version": "~=0.7.0",
  "entry": "main.py",
  "author": "松峰",

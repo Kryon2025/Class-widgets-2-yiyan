@@ -242,6 +242,10 @@ Item {
     }
 
     // ── 内容区（frame）：平时 == 整个窗口；编辑时固定在 (padSide, padTop) ──
+    // frame 是「提前设置的最大区域」；背景（不透明/玻璃）与文字不铺满它，而是贴合
+    // 实际文字内容：宽度 = 最长一行文字 + 内边距，高度 = 全部文字 + 内边距。
+    // 内容超出设定区域时，卡片固定为设定区域大小，文字在区域内裁剪。
+    // 卡片靠区域右上角对齐（默认桌面一言常驻右上角），短句时右侧/下方不留大片空白。
     Item {
         id: frame
         x: root.padSide
@@ -249,82 +253,155 @@ Item {
         width: root.contentW
         height: root.contentH
 
-        // 背景：液态玻璃开启时用玻璃面板（占位/真玻璃都按同一组属性接）
-        LiquidGlassPanel {
-            id: glass
-            anchors.fill: parent
-            visible: root.glassOn
-            active: root.glassOn
-            textureUrl: (root.glassOn && quoteBackend.deskGlassReady)
-                        ? ("image://dailyquote/backdrop?v=" + quoteBackend.deskGlassRevision) : ""
-            textureReady: quoteBackend.deskGlassReady
-            texX: quoteBackend.deskGlassTexX
-            texY: quoteBackend.deskGlassTexY
-            texW: quoteBackend.deskGlassTexW
-            texH: quoteBackend.deskGlassTexH
-            cardX: root.contentScreenX
-            cardY: root.contentScreenY
-            cardW: root.contentW
-            cardH: root.contentH
-            radius: 10
-            depth: quoteBackend.deskGlassDepth
-            frost: quoteBackend.deskGlassFrost
-            tintAlpha: quoteBackend.deskGlassTint
-            tintColor: quoteBackend.deskGlassTintColor
+        readonly property int cardPad: 12
+
+        // 与 Text 完全相同的字体设置，用来量文字的自然宽度（单行不换行）
+        FontMetrics {
+            id: fmBody
+            font.family: root.fam
+            font.pixelSize: root.fs
+            font.bold: true
+        }
+        FontMetrics {
+            id: fmSmall
+            font.family: root.fam
+            font.pixelSize: Math.max(9, Math.round(root.fs * 0.72))
+            font.bold: false
         }
 
-        // 玻璃关闭时的原有不透明背景
-        Rectangle {
-            id: bgRect
-            anchors.fill: parent
-            visible: !root.glassOn
-            radius: 10
-            color: root.bgOn ? Qt.rgba(0, 0, 0, root.bgOp) : "transparent"
+        function lineWidth(fm, text) {
+            var s = (text === undefined || text === null) ? "" : String(text)
+            var parts = s.split("\n")
+            var w = 0
+            for (var i = 0; i < parts.length; i++)
+                w = Math.max(w, fm.advanceWidth(parts[i]))
+            return w
         }
 
-        // 一言内容（原有布局与绑定，保持不变）
-        Column {
-            anchors.fill: parent
-            anchors.margins: 12
-            spacing: 8
+        // 所有可见文字里最宽一行的自然宽度
+        readonly property real naturalWidth: {
+            // 显式读取字体相关属性：FontMetrics 的 advanceWidth() 是函数调用，
+            // 不会自动建立绑定依赖；这里手动依赖，字号/字体变化时才会重算。
+            var _fs = root.fs
+            var _fam = root.fam
+            var _author = root.showAuthor
+            var m = 0
+            var qs = root.quotes || []
+            for (var i = 0; i < qs.length; i++) {
+                var q = qs[i] || {}
+                m = Math.max(m, frame.lineWidth(fmBody, q.content || ""))
+                if (q.translation)
+                    m = Math.max(m, frame.lineWidth(fmSmall, q.translation))
+                if (root.showAuthor)
+                    m = Math.max(m, frame.lineWidth(fmSmall, "—— " + (q.author || "")))
+            }
+            return m
+        }
+
+        readonly property bool hasCard: (root.quotes || []).length > 0
+        // 卡片尺寸：贴合内容，但不超过设定区域（+2px 余量防止字体舍入造成意外换行）
+        readonly property int cardW: hasCard
+            ? Math.max(1, Math.min(frame.width, Math.ceil(frame.naturalWidth) + 2 + 2 * frame.cardPad))
+            : 0
+        readonly property int cardH: hasCard
+            ? Math.max(1, Math.min(frame.height, Math.ceil(contentCol.implicitHeight) + 1 + 2 * frame.cardPad))
+            : 0
+
+        // 卡片：背景 / 玻璃，靠区域右上角对齐（宽度收缩时贴区域右边，高度收缩时贴区域顶边）
+        Item {
+            id: card
+            visible: frame.hasCard
+            x: frame.width - frame.cardW
+            y: 0
+            width: frame.cardW
+            height: frame.cardH
+
+            // 液态玻璃开启时用玻璃面板；卡片矩形（屏幕坐标）跟随实际卡片大小
+            LiquidGlassPanel {
+                id: glass
+                anchors.fill: parent
+                visible: root.glassOn
+                active: root.glassOn
+                textureUrl: (root.glassOn && quoteBackend.deskGlassReady)
+                            ? ("image://dailyquote/backdrop?v=" + quoteBackend.deskGlassRevision) : ""
+                textureReady: quoteBackend.deskGlassReady
+                texX: quoteBackend.deskGlassTexX
+                texY: quoteBackend.deskGlassTexY
+                texW: quoteBackend.deskGlassTexW
+                texH: quoteBackend.deskGlassTexH
+                cardX: root.contentScreenX + Math.round(card.x)
+                cardY: root.contentScreenY + Math.round(card.y)
+                cardW: Math.round(card.width)
+                cardH: Math.round(card.height)
+                radius: 10
+                depth: quoteBackend.deskGlassDepth
+                frost: quoteBackend.deskGlassFrost
+                tintAlpha: quoteBackend.deskGlassTint
+                tintColor: quoteBackend.deskGlassTintColor
+            }
+
+            // 玻璃关闭时的原有不透明背景
+            Rectangle {
+                id: bgRect
+                anchors.fill: parent
+                visible: !root.glassOn
+                radius: 10
+                color: root.bgOn ? Qt.rgba(0, 0, 0, root.bgOp) : "transparent"
+            }
+        }
+
+        // 文字裁剪区：卡片内部（内容超出设定区域时裁掉多出来的行）
+        Item {
+            id: textClip
+            x: Math.round(card.x) + frame.cardPad
+            y: frame.cardPad
+            width: Math.max(0, Math.round(card.width) - 2 * frame.cardPad)
+            height: Math.max(0, frame.height - frame.cardPad)
             clip: true
 
-            Repeater {
-                model: root.quotes
-                delegate: Column {
-                    width: parent.width
-                    spacing: 2
+            // 一言内容（原有布局与绑定，保持不变）
+            Column {
+                id: contentCol
+                width: parent.width
+                spacing: 8
 
-                    Text {
+                Repeater {
+                    model: root.quotes
+                    delegate: Column {
                         width: parent.width
-                        text: modelData.content
-                        color: root.tcolor
-                        font.family: root.fam
-                        font.pixelSize: root.fs
-                        font.bold: true
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 4
-                        elide: Text.ElideRight
-                    }
-                    Text {
-                        width: parent.width
-                        text: modelData.translation || ""
-                        visible: text !== ""
-                        color: root.tcolor
-                        opacity: 0.85
-                        font.family: root.fam
-                        font.pixelSize: Math.max(9, Math.round(root.fs * 0.72))
-                        wrapMode: Text.Wrap
-                    }
-                    Text {
-                        width: parent.width
-                        visible: root.showAuthor
-                        text: "—— " + modelData.author
-                        color: root.tcolor
-                        opacity: 0.75
-                        font.family: root.fam
-                        font.pixelSize: Math.max(9, Math.round(root.fs * 0.72))
-                        horizontalAlignment: Text.AlignRight
+                        spacing: 2
+
+                        Text {
+                            width: parent.width
+                            text: modelData.content
+                            color: root.tcolor
+                            font.family: root.fam
+                            font.pixelSize: root.fs
+                            font.bold: true
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 4
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            width: parent.width
+                            text: modelData.translation || ""
+                            visible: text !== ""
+                            color: root.tcolor
+                            opacity: 0.85
+                            font.family: root.fam
+                            font.pixelSize: Math.max(9, Math.round(root.fs * 0.72))
+                            wrapMode: Text.Wrap
+                        }
+                        Text {
+                            width: parent.width
+                            visible: root.showAuthor
+                            text: "—— " + modelData.author
+                            color: root.tcolor
+                            opacity: 0.75
+                            font.family: root.fam
+                            font.pixelSize: Math.max(9, Math.round(root.fs * 0.72))
+                            horizontalAlignment: Text.AlignRight
+                        }
                     }
                 }
             }
